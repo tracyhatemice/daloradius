@@ -17,6 +17,8 @@ on:
       - 'init.sh'
       - 'app/operators/**'
       - 'app/common/**'
+      - 'contrib/db/**'
+      - 'contrib/scripts/**'
       - '.github/workflows/build-management-image.yml'
 
 env:
