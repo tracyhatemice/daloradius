@@ -285,6 +285,191 @@ function dalo_operators_password_column(PDO $pdo) {
     return is_array($row) ? $row : null;
 }
 
+/** Check whether a column exists in the current database schema. */
+function dalo_migration_column_exists(PDO $pdo, $table, $column) {
+    $stmt = $pdo->prepare(
+        'SELECT COUNT(*)
+         FROM information_schema.COLUMNS
+         WHERE TABLE_SCHEMA = DATABASE()
+           AND TABLE_NAME = ?
+           AND COLUMN_NAME = ?'
+    );
+    $stmt->execute(array($table, $column));
+    $exists = (int) $stmt->fetchColumn() > 0;
+    $stmt->closeCursor();
+    return $exists;
+}
+
+/** Check whether an index exists by name in the current database schema. */
+function dalo_migration_index_exists(PDO $pdo, $table, $index) {
+    $stmt = $pdo->prepare(
+        'SELECT COUNT(*)
+         FROM information_schema.STATISTICS
+         WHERE TABLE_SCHEMA = DATABASE()
+           AND TABLE_NAME = ?
+           AND INDEX_NAME = ?'
+    );
+    $stmt->execute(array($table, $index));
+    $exists = (int) $stmt->fetchColumn() > 0;
+    $stmt->closeCursor();
+    return $exists;
+}
+
+/** Split an ALTER TABLE body into top-level comma-separated clauses. */
+function dalo_split_top_level_clauses($sqlFragment) {
+    $clauses = array();
+    $buffer = '';
+    $depth = 0;
+    $inSingle = false;
+    $inDouble = false;
+    $inBacktick = false;
+    $length = strlen($sqlFragment);
+
+    for ($i = 0; $i < $length; $i++) {
+        $ch = $sqlFragment[$i];
+        $next = ($i + 1 < $length) ? $sqlFragment[$i + 1] : '';
+
+        if ($inSingle) {
+            $buffer .= $ch;
+            if ($ch === '\\' && $next !== '') {
+                $buffer .= $next;
+                $i++;
+            } elseif ($ch === "'") {
+                if ($next === "'") {
+                    $buffer .= $next;
+                    $i++;
+                } else {
+                    $inSingle = false;
+                }
+            }
+            continue;
+        }
+        if ($inDouble) {
+            $buffer .= $ch;
+            if ($ch === '\\' && $next !== '') {
+                $buffer .= $next;
+                $i++;
+            } elseif ($ch === '"') {
+                if ($next === '"') {
+                    $buffer .= $next;
+                    $i++;
+                } else {
+                    $inDouble = false;
+                }
+            }
+            continue;
+        }
+        if ($inBacktick) {
+            $buffer .= $ch;
+            if ($ch === '`') {
+                if ($next === '`') {
+                    $buffer .= $next;
+                    $i++;
+                } else {
+                    $inBacktick = false;
+                }
+            }
+            continue;
+        }
+
+        if ($ch === "'") {
+            $inSingle = true;
+            $buffer .= $ch;
+            continue;
+        }
+        if ($ch === '"') {
+            $inDouble = true;
+            $buffer .= $ch;
+            continue;
+        }
+        if ($ch === '`') {
+            $inBacktick = true;
+            $buffer .= $ch;
+            continue;
+        }
+        if ($ch === '(') {
+            $depth++;
+            $buffer .= $ch;
+            continue;
+        }
+        if ($ch === ')' && $depth > 0) {
+            $depth--;
+            $buffer .= $ch;
+            continue;
+        }
+        if ($ch === ',' && $depth === 0) {
+            $clauses[] = trim($buffer);
+            $buffer = '';
+            continue;
+        }
+        $buffer .= $ch;
+    }
+
+    if (trim($buffer) !== '') {
+        $clauses[] = trim($buffer);
+    }
+    return $clauses;
+}
+
+/**
+ * Translate MariaDB-only IF [NOT] EXISTS clauses in ALTER TABLE statements for
+ * MySQL 8+ by probing information_schema, keeping migration file checksums intact.
+ * Returns null when the statement's target state is already satisfied.
+ */
+function dalo_prepare_mysql_ddl(PDO $pdo, $sqlStatement) {
+    if (preg_match(
+        '/\AALTER\s+TABLE\s+`?([A-Za-z0-9_]+)`?\s+MODIFY\s+(?:COLUMN\s+)?IF\s+EXISTS\s+`?([A-Za-z0-9_]+)`?\s+(.+)\z/is',
+        $sqlStatement,
+        $m
+    )) {
+        if (!dalo_migration_column_exists($pdo, $m[1], $m[2])) {
+            return null;
+        }
+        return 'ALTER TABLE `' . $m[1] . '` MODIFY COLUMN `' . $m[2] . '` ' . $m[3];
+    }
+
+    if (preg_match(
+        '/\AALTER\s+TABLE\s+`?([A-Za-z0-9_]+)`?\s+ADD\s+(UNIQUE\s+)?(INDEX|KEY)\s+IF\s+NOT\s+EXISTS\s+`?([A-Za-z0-9_]+)`?\s*(\(.+)\z/is',
+        $sqlStatement,
+        $m
+    )) {
+        if (dalo_migration_index_exists($pdo, $m[1], $m[4])) {
+            return null;
+        }
+        $unique = trim($m[2]) !== '' ? 'UNIQUE ' : '';
+        return 'ALTER TABLE `' . $m[1] . '` ADD ' . $unique . strtoupper($m[3]) . ' `' . $m[4] . '` ' . $m[5];
+    }
+
+    if (stripos($sqlStatement, 'IF NOT EXISTS') !== false
+        && preg_match('/\AALTER\s+TABLE\s+`?([A-Za-z0-9_]+)`?\s+(.+)\z/is', $sqlStatement, $m)) {
+        $table = $m[1];
+        $clauses = dalo_split_top_level_clauses($m[2]);
+        $rewritten = array();
+        $allMatched = count($clauses) > 0;
+        foreach ($clauses as $clause) {
+            if (!preg_match(
+                '/\AADD\s+(?:COLUMN\s+)?IF\s+NOT\s+EXISTS\s+`?([A-Za-z0-9_]+)`?\s+(.+)\z/is',
+                $clause,
+                $cm
+            )) {
+                $allMatched = false;
+                break;
+            }
+            if (!dalo_migration_column_exists($pdo, $table, $cm[1])) {
+                $rewritten[] = 'ADD COLUMN `' . $cm[1] . '` ' . $cm[2];
+            }
+        }
+        if ($allMatched) {
+            if (!$rewritten) {
+                return null;
+            }
+            return 'ALTER TABLE `' . $table . '` ' . implode(', ', $rewritten);
+        }
+    }
+
+    return $sqlStatement;
+}
+
 $pdo = null;
 $lockName = null;
 $writesStarted = false;
@@ -324,7 +509,7 @@ try {
 
     $settings = dalo_pdo_settings($configValues, $locationName);
     if (!in_array(strtolower((string) $settings['engine']), array('mysql', 'mysqli'), true)) {
-        throw new RuntimeException('Only MariaDB configurations are supported.');
+        throw new RuntimeException('Only MariaDB/MySQL configurations are supported.');
     }
 
     $standardTables = array(
@@ -345,8 +530,12 @@ try {
     $pdo = dalo_pdo_connect($configValues, $locationName);
 
     $version = (string) $pdo->query('SELECT VERSION()')->fetchColumn();
-    if (stripos($version, 'MariaDB') === false) {
-        throw new RuntimeException('The bundled SQL is MariaDB-specific; MySQL is not supported.');
+    $isMariaDb = stripos($version, 'MariaDB') !== false;
+    if (!$isMariaDb) {
+        $mysqlVersion = preg_replace('/[^0-9.].*\z/', '', $version);
+        if ($mysqlVersion === '' || version_compare($mysqlVersion, '8.0.0', '<')) {
+            throw new RuntimeException('Only MariaDB or MySQL 8.0+ is supported.');
+        }
     }
 
     // Reject a wrong/incomplete installation before history creation or DDL.
@@ -357,7 +546,7 @@ try {
         'operators_acl_files' => array('file', 'category', 'section'),
         'userinfo' => array('portalloginpassword'),
     );
-    $metadata = $pdo->query("SELECT c.TABLE_NAME, c.COLUMN_NAME
+    $metadata = $pdo->query("SELECT c.TABLE_NAME AS table_name, c.COLUMN_NAME AS column_name
         FROM information_schema.COLUMNS c
         JOIN information_schema.TABLES t
           ON t.TABLE_SCHEMA = c.TABLE_SCHEMA AND t.TABLE_NAME = c.TABLE_NAME
@@ -366,7 +555,7 @@ try {
           AND c.TABLE_NAME IN ('operators', 'operators_acl', 'operators_acl_files', 'userinfo')");
     $present = array();
     while ($column = $metadata->fetch(PDO::FETCH_ASSOC)) {
-        $present[$column['TABLE_NAME']][] = $column['COLUMN_NAME'];
+        $present[$column['table_name']][] = $column['column_name'];
     }
     $metadata->closeCursor();
     foreach ($requiredColumns as $table => $columns) {
@@ -630,6 +819,12 @@ try {
                             if ($colType === 'varchar' && $colLen === 95 && $isNullable) {
                                 continue;
                             }
+                        }
+                    }
+                    if (!$isMariaDb) {
+                        $sqlStatement = dalo_prepare_mysql_ddl($pdo, $sqlStatement);
+                        if ($sqlStatement === null) {
+                            continue;
                         }
                     }
                     $pdo->exec($sqlStatement);

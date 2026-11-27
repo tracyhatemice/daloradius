@@ -19,6 +19,11 @@ MYSQL_DATABASE=${MYSQL_DATABASE:-raddb}
 MYSQL_USER=${MYSQL_USER:-raduser}
 MYSQL_PASSWORD=${MYSQL_PASSWORD:-radpass}
 MYSQL_WAIT_INTERVAL=${MYSQL_WAIT_INTERVAL:-5}
+# The MariaDB client shipped since Debian 13 verifies the server certificate by
+# default, which rejects the self-signed certificate MySQL generates for itself.
+# Keep the connection encrypted but skip chain verification unless a deployment
+# opts in (which needs a CA the client trusts, configured in my.cnf).
+MYSQL_SSL_VERIFY_SERVER_CERT=${MYSQL_SSL_VERIFY_SERVER_CERT:-0}
 
 function normalize_ldap_timeout {
     local value="$1"
@@ -91,6 +96,11 @@ function create_mysql_defaults_file {
         printf 'port=%s\n' "$MYSQL_PORT"
         printf 'user=%s\n' "$MYSQL_USER"
         printf 'password=%s\n' "$MYSQL_PASSWORD"
+        printf 'ssl-verify-server-cert=%s\n' "$MYSQL_SSL_VERIFY_SERVER_CERT"
+        # Match the session the application opens (see common/includes/pdo_connection.php).
+        # The schema keeps zero-date defaults, which a strict server rejects whenever a
+        # migration rebuilds one of those tables.
+        printf "init-command=SET SESSION sql_mode=''\n"
     } > "$MYSQL_DEFAULTS_FILE"
 }
 
@@ -240,19 +250,42 @@ function init_database {
     echo "Database initialization for daloRADIUS completed."
 }
 
+function schema_count {
+    local description="$1"
+    local sql="$2"
+    local count
+
+    # A failed query must never be mistaken for 0 ("table absent"): callers react
+    # to missing tables by importing schema, and the dictionary import drops the
+    # existing table. Abort instead, so the container restarts rather than losing data.
+    if ! count=$(mysql --defaults-extra-file="$MYSQL_DEFAULTS_FILE" --batch --skip-column-names "$MYSQL_DATABASE" <<EOSQL
+$sql
+EOSQL
+    ); then
+        echo "Unable to query the database for $description; aborting startup." >&2
+        return 1
+    fi
+
+    case "$count" in
+        ''|*[!0-9]*)
+            echo "Unexpected result while checking $description; aborting startup." >&2
+            return 1
+            ;;
+    esac
+
+    printf '%s' "$count"
+}
+
 function table_exists {
     local table_name="$1"
     local escaped_table_name
     local count
 
     escaped_table_name=$(printf '%s' "$table_name" | sed -e "s/'/''/g")
-    count=$(mysql --defaults-extra-file="$MYSQL_DEFAULTS_FILE" --batch --skip-column-names "$MYSQL_DATABASE" <<EOSQL
-SELECT COUNT(*)
+    count=$(schema_count "table '$table_name'" "SELECT COUNT(*)
 FROM information_schema.tables
 WHERE table_schema = DATABASE()
-  AND table_name = '$escaped_table_name';
-EOSQL
-)
+  AND table_name = '$escaped_table_name';") || exit 1
 
     test "$count" -gt 0
 }
@@ -271,12 +304,10 @@ function count_existing_tables {
         fi
     done
 
-    mysql --defaults-extra-file="$MYSQL_DEFAULTS_FILE" --batch --skip-column-names "$MYSQL_DATABASE" <<EOSQL
-SELECT COUNT(*)
+    schema_count "existing tables" "SELECT COUNT(*)
 FROM information_schema.tables
 WHERE table_schema = DATABASE()
-  AND table_name IN ($in_list);
-EOSQL
+  AND table_name IN ($in_list);"
 }
 
 function ensure_dictionary {
@@ -346,7 +377,7 @@ else
         batch_history billing_history billing_merchant billing_paypal
         billing_plans billing_plans_profiles billing_rates hotspots invoice
         invoice_items invoice_status invoice_type messages node operators
-        operators_acl operators_acl_files payment payment_type proxys rates
+        operators_acl operators_acl_files payment payment_type proxys
         realms userbillinfo userinfo
     )
     ALL_DALO_TABLES=(
@@ -359,7 +390,7 @@ else
     )
     ALL_FREERADIUS_TABLES=(
         "${CORE_FREERADIUS_TABLES[@]}"
-        nasreload radippool wimax cui radhuntgroup
+        nasreload radippool wimax cui radhuntgroup nas_usage_rate
     )
     EXISTING_REQUIRED_DALO=$(count_existing_tables "${REQUIRED_DALO_TABLES[@]}")
     EXISTING_ANY_DALO=$(count_existing_tables "${ALL_DALO_TABLES[@]}")
@@ -372,11 +403,11 @@ else
         exit 1
     else
         # mariadb-daloradius.sql inserts into radgroupcheck and indexes radacct/radpostauth/radcheck.
-        # Only skip fr3-mariadb-freeradius.sql when all 13 declared FreeRADIUS tables exist.
+        # Only skip fr3-mariadb-freeradius.sql when all 14 declared FreeRADIUS tables exist.
         # Because fr3-mariadb-freeradius.sql uses CREATE TABLE IF NOT EXISTS exclusively, it is
         # safe to run on a truly empty DB or on an existing standard FreeRADIUS DB that has all
-        # 8 core tables but lacks optional tables (e.g. wimax/cui/radhuntgroup). Refuse truly
-        # partial FreeRADIUS schemas with missing core tables.
+        # 8 core tables but lacks optional tables (e.g. wimax/cui/radhuntgroup/nas_usage_rate).
+        # Refuse truly partial FreeRADIUS schemas with missing core tables.
         EXISTING_ALL_FR=$(count_existing_tables "${ALL_FREERADIUS_TABLES[@]}")
         EXISTING_CORE_FR=$(count_existing_tables "${CORE_FREERADIUS_TABLES[@]}")
         if [ "$EXISTING_ALL_FR" -eq "${#ALL_FREERADIUS_TABLES[@]}" ]; then
