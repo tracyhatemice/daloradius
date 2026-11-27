@@ -104,6 +104,7 @@ session.cookie_secure=1\n\
 session.use_strict_mode=1\n\
 session.use_trans_sid=0\n\
 session.cookie_samesite=Strict\n\
+session.upload_progress.enabled=0\n\
 display_errors=Off\n\
 display_startup_errors=Off\n\
 log_errors=On\n\
