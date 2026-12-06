@@ -11,7 +11,7 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends \
         apache2 \
         libapache2-mod-php \
-        # php CLI used by init.sh and contrib/scripts/maintenance/migrate-db.php
+        # php CLI used by init.sh and optional manual migrate-db.php runs
         php-cli \
         # PDO MySQL, the daloRADIUS database layer (PEAR DB is no longer used)
         php-mysql \
@@ -23,7 +23,7 @@ RUN apt-get update \
         php-curl \
         # SMTP over TLS
         ca-certificates \
-        # mysql client used by init.sh for schema checks and migrations
+        # mysql client used for optional manual schema inspection or init.sh --migrate-only
         mariadb-client-core \
     && rm -rf /var/lib/apt/lists/* \
     # Enable Apache modules
@@ -151,8 +151,8 @@ RUN printf '<VirtualHost *:80>\n\
 ### --- Copy application files ---
 COPY app/operators /var/www/daloradius/app/operators
 COPY app/common /var/www/daloradius/app/common
-# Schemas, the dictionary and the migrations init.sh imports on first run and on
-# upgrade, plus contrib/scripts/maintenance/migrate-db.php invoked by init.sh.
+# Bundled schemas, dictionary, and migrate-db.php for optional manual review or
+# migration (init.sh skips automatic DB setup when DALORADIUS_SKIP_DB_INIT=true).
 # Not reachable over HTTP: the vhost denies /var/www/daloradius itself.
 COPY contrib/db /var/www/daloradius/contrib/db
 COPY contrib/scripts /var/www/daloradius/contrib/scripts
@@ -165,7 +165,15 @@ RUN mkdir -p /data /var/www/daloradius/var/log /var/www/daloradius/var/backup \
     && chown -R www-data:www-data /var/www/daloradius \
     && chmod +x /var/www/daloradius/init.sh \
     # Remove the wait_for_mysql call - not needed for management-only
-    && sed -i '/^wait_for_mysql$/d' /var/www/daloradius/init.sh
+    && sed -i '/^[[:space:]]*wait_for_mysql$/d' /var/www/daloradius/init.sh
+
+### --- Database Startup Policy ---
+# Management-only startup writes/refreshes daloradius.conf.php and starts Apache
+# without automatic schema imports, dictionary writes, or migrations, so schema
+# differences never block container startup. Operators can still inspect or apply
+# migrations manually via `php /var/www/daloradius/contrib/scripts/maintenance/migrate-db.php`,
+# `init.sh --migrate-only`, or `-e DALORADIUS_SKIP_DB_INIT=false`.
+ENV DALORADIUS_SKIP_DB_INIT=true
 
 EXPOSE 80
 

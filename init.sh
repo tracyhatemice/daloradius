@@ -25,6 +25,25 @@ MYSQL_WAIT_INTERVAL=${MYSQL_WAIT_INTERVAL:-5}
 # opts in (which needs a CA the client trusts, configured in my.cnf).
 MYSQL_SSL_VERIFY_SERVER_CERT=${MYSQL_SSL_VERIFY_SERVER_CERT:-0}
 
+function normalize_boolean {
+    local name="$1"
+    local raw="$2"
+    case "${raw,,}" in
+        1|true|yes|on) printf 'true' ;;
+        0|false|no|off) printf 'false' ;;
+        *)
+            echo "Invalid boolean value for ${name}." >&2
+            exit 1
+            ;;
+    esac
+}
+
+# Skip automatic DB readiness checks, schema imports, dictionary seeding, and
+# schema migrations during normal startup (management-only image defaults this
+# to true so operators review and apply DB changes manually; --migrate-only
+# always runs the DB/migration path explicitly).
+SKIP_DB_INIT=$(normalize_boolean "DALORADIUS_SKIP_DB_INIT" "${DALORADIUS_SKIP_DB_INIT:-false}")
+
 function normalize_ldap_timeout {
     local value="$1"
 
@@ -346,7 +365,6 @@ function wait_for_mysql {
 }
 
 echo "Starting daloRADIUS..."
-create_mysql_defaults_file
 
 INIT_LOCK=/data/.init_done
 if test -f "$INIT_LOCK"; then
@@ -362,79 +380,85 @@ else
 fi
 
 refresh_operator_auth_config
-wait_for_mysql
 
-FRESH_DB_INIT=false
-DB_LOCK=/data/.db_init_done
-if test -f "$DB_LOCK"; then
-    echo "Database lock file exists, skipping initial setup of mysql database."
+if [[ "$MIGRATE_ONLY" == false && "$SKIP_DB_INIT" == true ]]; then
+    echo "Skipping automatic database initialization and schema migrations (DALORADIUS_SKIP_DB_INIT=true)."
 else
-    # All non-migration base tables created by mariadb-daloradius.sql.
-    # Migration-created tables (chilli_paypal_events), the migration ledger
-    # (daloradius_schema_migrations), and the separately loaded dictionary table
-    # are allowed to be absent on pre-migration existing databases.
-    REQUIRED_DALO_TABLES=(
-        batch_history billing_history billing_merchant billing_paypal
-        billing_plans billing_plans_profiles billing_rates hotspots invoice
-        invoice_items invoice_status invoice_type messages node operators
-        operators_acl operators_acl_files payment payment_type proxys
-        realms userbillinfo userinfo
-    )
-    ALL_DALO_TABLES=(
-        "${REQUIRED_DALO_TABLES[@]}"
-        chilli_paypal_events daloradius_schema_migrations dictionary
-    )
-    CORE_FREERADIUS_TABLES=(
-        radacct radcheck radgroupcheck radgroupreply radreply radusergroup
-        radpostauth nas
-    )
-    ALL_FREERADIUS_TABLES=(
-        "${CORE_FREERADIUS_TABLES[@]}"
-        nasreload radippool wimax cui radhuntgroup nas_usage_rate
-    )
-    EXISTING_REQUIRED_DALO=$(count_existing_tables "${REQUIRED_DALO_TABLES[@]}")
-    EXISTING_ANY_DALO=$(count_existing_tables "${ALL_DALO_TABLES[@]}")
+    create_mysql_defaults_file
+    wait_for_mysql
 
-    if [ "$EXISTING_REQUIRED_DALO" -eq "${#REQUIRED_DALO_TABLES[@]}" ]; then
-        echo "Existing daloRADIUS database schema detected, skipping initial setup of mysql database."
-    elif [ "$EXISTING_ANY_DALO" -gt 0 ]; then
-        echo "ERROR: Partial daloRADIUS database schema detected (${EXISTING_REQUIRED_DALO}/${#REQUIRED_DALO_TABLES[@]} required base tables, ${EXISTING_ANY_DALO} total daloRADIUS tables)." >&2
-        echo "ERROR: Refusing to import mariadb-daloradius.sql (which drops tables). Inspect or restore the database manually." >&2
-        exit 1
+    FRESH_DB_INIT=false
+    DB_LOCK=/data/.db_init_done
+    if test -f "$DB_LOCK"; then
+        echo "Database lock file exists, skipping initial setup of mysql database."
     else
-        # mariadb-daloradius.sql inserts into radgroupcheck and indexes radacct/radpostauth/radcheck.
-        # Only skip fr3-mariadb-freeradius.sql when all 14 declared FreeRADIUS tables exist.
-        # Because fr3-mariadb-freeradius.sql uses CREATE TABLE IF NOT EXISTS exclusively, it is
-        # safe to run on a truly empty DB or on an existing standard FreeRADIUS DB that has all
-        # 8 core tables but lacks optional tables (e.g. wimax/cui/radhuntgroup/nas_usage_rate).
-        # Refuse truly partial FreeRADIUS schemas with missing core tables.
-        EXISTING_ALL_FR=$(count_existing_tables "${ALL_FREERADIUS_TABLES[@]}")
-        EXISTING_CORE_FR=$(count_existing_tables "${CORE_FREERADIUS_TABLES[@]}")
-        if [ "$EXISTING_ALL_FR" -eq "${#ALL_FREERADIUS_TABLES[@]}" ]; then
-            echo "Existing FreeRADIUS database schema detected, skipping FreeRADIUS base schema import."
-        elif [ "$EXISTING_ALL_FR" -eq 0 ] || [ "$EXISTING_CORE_FR" -eq "${#CORE_FREERADIUS_TABLES[@]}" ]; then
-            init_freeradius_database
-        else
-            echo "ERROR: Partial FreeRADIUS database schema detected (${EXISTING_CORE_FR}/${#CORE_FREERADIUS_TABLES[@]} core tables, ${EXISTING_ALL_FR}/${#ALL_FREERADIUS_TABLES[@]} total FreeRADIUS tables)." >&2
-            echo "ERROR: Refusing to run initial database import over a partial schema. Inspect or restore the database manually." >&2
-            exit 1
-        fi
-        init_database
-        FRESH_DB_INIT=true
-    fi
-    date > "$DB_LOCK"
-fi
+        # All non-migration base tables created by mariadb-daloradius.sql.
+        # Migration-created tables (chilli_paypal_events), the migration ledger
+        # (daloradius_schema_migrations), and the separately loaded dictionary table
+        # are allowed to be absent on pre-migration existing databases.
+        REQUIRED_DALO_TABLES=(
+            batch_history billing_history billing_merchant billing_paypal
+            billing_plans billing_plans_profiles billing_rates hotspots invoice
+            invoice_items invoice_status invoice_type messages node operators
+            operators_acl operators_acl_files payment payment_type proxys
+            realms userbillinfo userinfo
+        )
+        ALL_DALO_TABLES=(
+            "${REQUIRED_DALO_TABLES[@]}"
+            chilli_paypal_events daloradius_schema_migrations dictionary
+        )
+        CORE_FREERADIUS_TABLES=(
+            radacct radcheck radgroupcheck radgroupreply radreply radusergroup
+            radpostauth nas
+        )
+        ALL_FREERADIUS_TABLES=(
+            "${CORE_FREERADIUS_TABLES[@]}"
+            nasreload radippool wimax cui radhuntgroup nas_usage_rate
+        )
+        EXISTING_REQUIRED_DALO=$(count_existing_tables "${REQUIRED_DALO_TABLES[@]}")
+        EXISTING_ANY_DALO=$(count_existing_tables "${ALL_DALO_TABLES[@]}")
 
-# Check outside DB_LOCK so already-initialized deployments missing the
-# dictionary are repaired without reimporting the application schema.
-ensure_dictionary
-run_schema_migrations
-if [[ "$MIGRATE_ONLY" == true ]]; then
-    echo "Schema migration completed; application services were not started."
-    exit 0
+        if [ "$EXISTING_REQUIRED_DALO" -eq "${#REQUIRED_DALO_TABLES[@]}" ]; then
+            echo "Existing daloRADIUS database schema detected, skipping initial setup of mysql database."
+        elif [ "$EXISTING_ANY_DALO" -gt 0 ]; then
+            echo "ERROR: Partial daloRADIUS database schema detected (${EXISTING_REQUIRED_DALO}/${#REQUIRED_DALO_TABLES[@]} required base tables, ${EXISTING_ANY_DALO} total daloRADIUS tables)." >&2
+            echo "ERROR: Refusing to import mariadb-daloradius.sql (which drops tables). Inspect or restore the database manually." >&2
+            exit 1
+        else
+            # mariadb-daloradius.sql inserts into radgroupcheck and indexes radacct/radpostauth/radcheck.
+            # Only skip fr3-mariadb-freeradius.sql when all 14 declared FreeRADIUS tables exist.
+            # Because fr3-mariadb-freeradius.sql uses CREATE TABLE IF NOT EXISTS exclusively, it is
+            # safe to run on a truly empty DB or on an existing standard FreeRADIUS DB that has all
+            # 8 core tables but lacks optional tables (e.g. wimax/cui/radhuntgroup/nas_usage_rate).
+            # Refuse truly partial FreeRADIUS schemas with missing core tables.
+            EXISTING_ALL_FR=$(count_existing_tables "${ALL_FREERADIUS_TABLES[@]}")
+            EXISTING_CORE_FR=$(count_existing_tables "${CORE_FREERADIUS_TABLES[@]}")
+            if [ "$EXISTING_ALL_FR" -eq "${#ALL_FREERADIUS_TABLES[@]}" ]; then
+                echo "Existing FreeRADIUS database schema detected, skipping FreeRADIUS base schema import."
+            elif [ "$EXISTING_ALL_FR" -eq 0 ] || [ "$EXISTING_CORE_FR" -eq "${#CORE_FREERADIUS_TABLES[@]}" ]; then
+                init_freeradius_database
+            else
+                echo "ERROR: Partial FreeRADIUS database schema detected (${EXISTING_CORE_FR}/${#CORE_FREERADIUS_TABLES[@]} core tables, ${EXISTING_ALL_FR}/${#ALL_FREERADIUS_TABLES[@]} total FreeRADIUS tables)." >&2
+                echo "ERROR: Refusing to run initial database import over a partial schema. Inspect or restore the database manually." >&2
+                exit 1
+            fi
+            init_database
+            FRESH_DB_INIT=true
+        fi
+        date > "$DB_LOCK"
+    fi
+
+    # Check outside DB_LOCK so already-initialized deployments missing the
+    # dictionary are repaired without reimporting the application schema.
+    ensure_dictionary
+    run_schema_migrations
+    if [[ "$MIGRATE_ONLY" == true ]]; then
+        echo "Schema migration completed; application services were not started."
+        exit 0
+    fi
+    cleanup_mysql_defaults
 fi
 
 # Start Apache2 in the foreground
-cleanup_mysql_defaults
 trap - EXIT
 exec /usr/sbin/apachectl -DFOREGROUND -k start
